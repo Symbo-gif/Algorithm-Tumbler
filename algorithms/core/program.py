@@ -1,45 +1,53 @@
 # Copyright 2025 Damien Davison, Michael Maillet, and Sacha Davison, Recursive AI Devs
 # SPDX-License-Identifier: Apache-2.0
-
 import copy
 from .node import ASTNode
 
 
-class Program:
-    def __init__(self, nodes, edges):
-        self.nodes = nodes
-        self.edges = edges
-        self._validate()
+class InputNode(ASTNode):
+    def __init__(self, name, output_type):
+        super().__init__([], output_type)
+        self.name = name
 
-    def _validate(self):
-        done, active = set(), set()
+
+class Program:
+    def __init__(self, nodes, edges, output=None):
+        # Legacy edges may point either way. Children define execution.
+        self.output = output if output is not None else (nodes[-1] if nodes else None)
+        self.nodes = []
+        active, done = set(), set()
 
         def visit(node):
             if node in active:
                 raise ValueError('Program contains cycles')
             if node in done:
                 return
+            if len(node.children) != len(node.input_types):
+                raise ValueError('Invalid arity')
             active.add(node)
-            for child in self.edges.get(node, []):
+            for child, expected in zip(node.children, node.input_types):
+                if child.output_type != expected:
+                    raise TypeError('Type mismatch')
                 visit(child)
             active.remove(node)
             done.add(node)
+            self.nodes.append(node)
 
-        for node in self.nodes:
-            visit(node)
-            for i, child in enumerate(node.children):
-                if child.output_type != node.input_types[i]:
-                    raise TypeError(f'Type mismatch in {node}')
+        if self.output is not None:
+            visit(self.output)
+
+    @property
+    def edges(self):
+        return {n: list(n.children) for n in self.nodes}
 
     def execute(self, inputs):
-        memo = {}
-
-        def evaluate(node):
-            if node not in memo:
-                memo[node] = node.execute([evaluate(c) for c in node.children])
-            return memo[node]
-
-        return evaluate(self.nodes[-1]) if self.nodes else None
+        values = {}
+        for n in self.nodes:
+            if isinstance(n, InputNode):
+                values[n] = inputs[n.name]
+            else:
+                values[n] = n.execute([values[c] for c in n.children])
+        return values.get(self.output)
 
     def ast_size(self):
         return sum(1 + len(n.children) for n in self.nodes)
@@ -47,19 +55,16 @@ class Program:
     def copy(self):
         return copy.deepcopy(self)
 
-    def extract_subtree(self, target: ASTNode):
+    def extract_subtree(self, target):
         return copy.deepcopy(target)
 
-    def substitute_subtree(self, target: ASTNode, replacement: ASTNode):
+    def substitute_subtree(self, target, replacement):
         if not any(n is target for n in self.nodes):
             raise ValueError('Target not in program')
         if target.output_type != replacement.output_type:
             raise TypeError('Replacement output type mismatch')
-        # Redirect every reference in one copy operation, including edge keys.
-        memo = {id(target): copy.deepcopy(replacement)}
-        nodes, edges = copy.deepcopy((self.nodes, self.edges), memo)
-        edges[nodes[next(i for i, n in enumerate(self.nodes) if n is target)]] = memo[id(target)].children.copy()
-        return Program(nodes, edges)
+        root = copy.deepcopy(self.output, {id(target): copy.deepcopy(replacement)})
+        return Program([], {}, output=root)
 
     def __repr__(self):
         return f'Program(nodes={len(self.nodes)})'
